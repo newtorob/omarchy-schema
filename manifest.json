@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "id": "newtorob.schema",
+  "name": "Schema",
+  "version": "1.0.0",
+  "author": "Rob Newton",
+  "license": "AGPL-3.0",
+  "description": "Live interactive SQLite ER-diagram node graph, visual EXPLAIN QUERY PLAN debugger, missing foreign-key index detector, and B-Tree storage map built natively inside omarchy-shell. Auto-discovers local .sqlite3/.db files strictly read-only with zero network access.",
+  "kinds": [
+    "bar-widget",
+    "overlay"
+  ],
+  "entryPoints": {
+    "barWidget": "Widget.qml",
+    "overlay": "SchemaOverlay.qml"
+  },
+  "barWidget": {
+    "displayName": "Schema",
+    "description": "Interactive SQLite ER graph, EXPLAIN QUERY PLAN debugger, and B-Tree storage map in the Omarchy bar. Left-click opens the ER Graph; right-click opens Query X-Ray; middle-click opens Storage Map.",
+    "category": "Developer Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showLabel": true,
+      "defaultView": "graph",
+      "dbPath": "",
+      "searchRoot": ""
+    },
+    "schema": [
+      {
+        "key": "showLabel",
+        "type": "boolean",
+        "label": "Show live label in the bar",
+        "defaultValue": true,
+        "description": "Off shows only the compact 3-node ER graph glyph."
+      },
+      {
+        "key": "defaultView",
+        "type": "enum",
+        "label": "Default overlay view",
+        "options": [
+          "graph",
+          "query",
+          "storage"
+        ],
+        "defaultValue": "graph"
+      },
+      {
+        "key": "dbPath",
+        "type": "string",
+        "label": "Pinned SQLite database path (optional)",
+        "defaultValue": "",
+        "description": "Optional absolute path (or ~/path) to a local .sqlite3/.db file. Leave empty to auto-discover databases in common project directories or explore the built-in Sandbox."
+      },
+      {
+        "key": "searchRoot",
+        "type": "string",
+        "label": "Extra project directory to scan (optional)",
+        "defaultValue": "",
+        "description": "Optional extra local directory to scan (up to depth 3, non-symlink) for .sqlite3/.db files."
+      }
+    ]
+  },
+  "keepLoaded": true
+}
