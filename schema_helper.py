@@ -5,13 +5,14 @@ Security & reliability invariants:
 - Python 3 standard library only (zero third-party packages).
 - Zero network egress, zero temporary files, zero /tmp writes, zero privilege
   escalation, zero process signaling, zero database mutations.
-- Every database file is opened via dir_fd + O_RDONLY | O_NOFOLLOW, verified
-  with fstat(S_ISREG) and os.pread(16, 0) == "SQLite format 3\\x00", and kept
-  open while SQLite connects with ?mode=ro&immutable=1; immediately after
-  connect (before any SQL runs), /proc/self/fd is checked to prove SQLite
-  opened exactly one fd matching the verified (st_dev, st_ino) and zero
-  -wal/-shm/-journal sidecar files.
-- Triple read-only lock: immutable URI ?mode=ro&immutable=1 (percent-encoded),
+- Every database file and any existing -wal/-shm/-journal sidecar is opened via
+  dir_fd + O_RDONLY | O_NOFOLLOW, verified with fstat(S_ISREG) and os.pread(16, 0)
+  == "SQLite format 3\\x00", and kept open while SQLite connects with lock-aware
+  ?mode=ro (no immutable=1 on live databases). Immediately after connect (before
+  any SQL runs) and again after the initial read lock opens sidecars,
+  /proc/self/fd is verified so every fd opened by SQLite matches the verified
+  main DB or verified regular sidecar identity on the same filesystem.
+- Triple read-only lock: lock-aware URI ?mode=ro (percent-encoded) + busy_timeout,
   PRAGMA query_only = ON, PRAGMA trusted_schema = OFF, and an explicit
   set_authorizer() allowlist permitting only SELECT/READ/read-only PRAGMAs.
 - Sample row fetches bound cell sizes inside SQL (using typeof/octet_length/
@@ -174,71 +175,85 @@ def resolve_user_path(raw_path):
 
 
 def open_verified_sqlite_fd(path):
-    """Open path via dir_fd + O_NOFOLLOW, verify regular SQLite 3 file, and check sidecars safely.
+    """Open path + existing sidecars via dir_fd + O_NOFOLLOW and verify regular SQLite 3 identity.
 
-    Returns (db_fd, dir_fd, meta, error_str). Caller owns db_fd and dir_fd and must close them
-    after closing the SQLite connection bound to db_fd.
+    Returns (db_fd, dir_fd, sidecar_fds, meta, error_str). Caller owns all returned fds and must
+    close them after closing the SQLite connection.
     """
     norm = resolve_user_path(path)
     if not norm:
-        return None, None, None, "Path must be an absolute path"
+        return None, None, {}, None, "Path must be an absolute path"
     parent_dir, base_name = os.path.split(norm)
     if not parent_dir or not base_name or base_name in (".", ".."):
-        return None, None, None, "Invalid database path"
+        return None, None, {}, None, "Invalid database path"
 
     dir_fd = None
     db_fd = None
+    sidecar_fds = {}
+    sidecar_inodes = {}
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     try:
         dir_fd = os.open(parent_dir, os.O_RDONLY | os.O_DIRECTORY)
-        db_fd = os.open(base_name, os.O_RDONLY | nofollow, dir_fd=dir_fd)
+        db_fd = os.open(base_name, os.O_RDONLY | nofollow | nonblock, dir_fd=dir_fd)
         st = os.fstat(db_fd)
         if not stat.S_ISREG(st.st_mode):
-            return None, None, None, "Target is not a regular file"
+            return None, None, {}, None, "Target is not a regular file"
         if st.st_size < 100:
-            return None, None, None, "File is too small to be a SQLite database"
+            return None, None, {}, None, "File is too small to be a SQLite database"
         hdr = os.pread(db_fd, 16, 0)
         if hdr != SQLITE_MAGIC:
-            return None, None, None, "File is not a SQLite 3 database"
+            return None, None, {}, None, "File is not a SQLite 3 database"
 
-        # Inspect -wal / -journal sidecars strictly via dir_fd + O_NOFOLLOW (SQLite opens
-        # immutable=1 on db_fd so it never reads, locks, or creates sidecar files itself).
+        # Pre-verify and pin any existing -wal / -shm / -journal sidecars via dir_fd + O_NOFOLLOW.
+        # Reject immediately if any sidecar is a symlink, FIFO, non-regular file, or on another device.
         wal_bytes = 0
-        wal_uncheckpointed = False
-        for suffix in ("-wal", "-journal"):
-            sfd = None
+        for suffix in ("-wal", "-shm", "-journal"):
             try:
-                sfd = os.open(base_name + suffix, os.O_RDONLY | nofollow, dir_fd=dir_fd)
+                sfd = os.open(base_name + suffix, os.O_RDONLY | nofollow | nonblock, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return None, None, {}, None, f"Refused unsafe SQLite sidecar {base_name}{suffix}: {exc}"
+            try:
                 sst = os.fstat(sfd)
-                if stat.S_ISREG(sst.st_mode) and sst.st_dev == st.st_dev:
-                    if suffix == "-wal" and sst.st_size > 0:
-                        wal_bytes = sst.st_size
-                        wal_uncheckpointed = True
-            except OSError:
-                pass
-            finally:
-                if sfd is not None:
-                    try:
-                        os.close(sfd)
-                    except OSError:
-                        pass
+                if not stat.S_ISREG(sst.st_mode) or sst.st_dev != st.st_dev:
+                    os.close(sfd)
+                    return None, None, {}, None, f"Refused non-regular SQLite sidecar {base_name}{suffix}"
+                sidecar_fds[suffix] = sfd
+                sidecar_inodes[suffix] = (sst.st_dev, sst.st_ino)
+                if suffix == "-wal":
+                    wal_bytes = sst.st_size
+            except OSError as exc:
+                try:
+                    os.close(sfd)
+                except OSError:
+                    pass
+                return None, None, {}, None, str(exc)[:160]
 
         meta = {
             "path": norm,
+            "baseName": base_name,
             "sizeBytes": st.st_size,
             "mtime": int(st.st_mtime),
             "dev": st.st_dev,
             "ino": st.st_ino,
             "walBytes": wal_bytes,
-            "walUncheckpointed": wal_uncheckpointed,
+            "sidecarInodes": sidecar_inodes,
         }
-        ret_db, ret_dir = db_fd, dir_fd
+        ret_db, ret_dir, ret_sc = db_fd, dir_fd, sidecar_fds
         db_fd = None
         dir_fd = None
-        return ret_db, ret_dir, meta, ""
+        sidecar_fds = {}
+        return ret_db, ret_dir, ret_sc, meta, ""
     except OSError as exc:
-        return None, None, None, str(exc)[:160]
+        return None, None, {}, None, str(exc)[:160]
     finally:
+        for sfd in sidecar_fds.values():
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
         if db_fd is not None:
             try:
                 os.close(db_fd)
@@ -253,7 +268,12 @@ def open_verified_sqlite_fd(path):
 
 def verify_sqlite_regular_file(path):
     """Verify path is a readable non-symlink regular file starting with SQLite 3 magic."""
-    db_fd, dir_fd, meta, err = open_verified_sqlite_fd(path)
+    db_fd, dir_fd, sidecar_fds, meta, err = open_verified_sqlite_fd(path)
+    for sfd in sidecar_fds.values():
+        try:
+            os.close(sfd)
+        except OSError:
+            pass
     if db_fd is not None:
         try:
             os.close(db_fd)
@@ -288,12 +308,13 @@ def strict_readonly_authorizer(action, arg1, arg2, dbname, source):
 
 
 class ReadonlySqliteHandle:
-    """Read-only SQLite connection bound to its verified kernel file descriptor."""
+    """Lock-aware read-only SQLite connection pinned to verified main DB and sidecar fds."""
 
-    def __init__(self, conn, db_fd, dir_fd, meta):
+    def __init__(self, conn, db_fd, dir_fd, sidecar_fds, meta):
         self.conn = conn
         self._db_fd = db_fd
         self._dir_fd = dir_fd
+        self._sidecar_fds = sidecar_fds or {}
         self.meta = meta
 
     def close(self):
@@ -303,6 +324,12 @@ class ReadonlySqliteHandle:
             except Exception:
                 pass
             self.conn = None
+        for sfd in self._sidecar_fds.values():
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+        self._sidecar_fds = {}
         if self._db_fd is not None:
             try:
                 os.close(self._db_fd)
@@ -337,9 +364,46 @@ def snapshot_open_fds():
     return out
 
 
+def verify_opened_sqlite_fds(before_fds, after_fds, dir_fd, meta, allow_new_sidecars=False):
+    """Verify every fd opened by SQLite matches the pinned main DB or verified sidecar inodes."""
+    new_fds = {fd: info for fd, info in after_fds.items() if fd not in before_fds}
+    main_id = (meta["dev"], meta["ino"])
+    pinned_sidecars = dict(meta.get("sidecarInodes") or {})
+    allowed = {main_id} | set(pinned_sidecars.values())
+
+    # If SQLite lazily created/opened a sidecar that did not exist before connect (e.g. -shm in
+    # WAL mode), verify it via dir_fd + lstat(follow_symlinks=False) as a regular file on st_dev.
+    if allow_new_sidecars:
+        base_name = meta["baseName"]
+        for suffix in ("-wal", "-shm", "-journal"):
+            if suffix in pinned_sidecars:
+                continue
+            try:
+                sst = os.stat(base_name + suffix, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISREG(sst.st_mode) and sst.st_dev == meta["dev"]:
+                    allowed.add((sst.st_dev, sst.st_ino))
+            except OSError:
+                pass
+
+    if not new_fds or len(new_fds) > 4:
+        raise RuntimeError("Unexpected file descriptors opened by SQLite")
+
+    saw_main = False
+    for _fd, (odev, oino, omode) in new_fds.items():
+        if not stat.S_ISREG(omode) or odev != meta["dev"]:
+            raise RuntimeError("SQLite opened non-regular or cross-device file descriptor")
+        if (odev, oino) == main_id:
+            saw_main = True
+        elif (odev, oino) not in allowed:
+            raise RuntimeError("Database or sidecar file identity changed during open")
+
+    if not saw_main:
+        raise RuntimeError("Database file identity changed during open")
+
+
 def open_readonly_sqlite(path, deadline, value_limit=MAX_SQLITE_VALUE_BYTES):
-    """Open verified SQLite DB, bind to verified (st_dev, st_ino), and lock out sidecars."""
-    db_fd, dir_fd, meta, err = open_verified_sqlite_fd(path)
+    """Open lock-aware read-only SQLite DB bound to verified main + sidecar file identities."""
+    db_fd, dir_fd, sidecar_fds, meta, err = open_verified_sqlite_fd(path)
     if db_fd is None or meta is None:
         raise ValueError(err or "Invalid SQLite file")
 
@@ -349,36 +413,44 @@ def open_readonly_sqlite(path, deadline, value_limit=MAX_SQLITE_VALUE_BYTES):
         if before_fds is None:
             raise RuntimeError("Cannot inspect open file descriptors to bind database identity")
 
-        # Percent-encode path and pass immutable=1 so SQLite opens only the main DB file and
-        # never opens, reads, locks, or creates -wal/-shm/-journal sidecars.
+        # Lock-aware read-only URI (?mode=ro without immutable=1) respects SQLite locking and
+        # WAL/journal change detection under concurrent writers.
         encoded = urllib.parse.quote(meta["path"], safe="/")
-        conn = sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True, timeout=0.6, check_same_thread=True)
+        conn = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True, timeout=0.6, check_same_thread=True)
 
-        # Immediately verify—BEFORE executing any SQL or reading pages—that SQLite opened
-        # exactly one regular file matching the verified (st_dev, st_ino) held by db_fd.
-        after_fds = snapshot_open_fds()
-        if after_fds is None:
+        # Verify main DB fd identity immediately after connect—BEFORE executing any SQL!
+        after_connect_fds = snapshot_open_fds()
+        if after_connect_fds is None:
             raise RuntimeError("Cannot verify SQLite file descriptor identity")
-        new_fds = {fd: info for fd, info in after_fds.items() if fd not in before_fds}
-        if len(new_fds) != 1:
-            raise RuntimeError("Unexpected file descriptors opened by SQLite")
-        opened_dev, opened_ino, opened_mode = next(iter(new_fds.values()))
-        if not stat.S_ISREG(opened_mode) or (opened_dev, opened_ino) != (meta["dev"], meta["ino"]):
-            raise RuntimeError("Database file identity changed during open")
+        verify_opened_sqlite_fds(before_fds, after_connect_fds, dir_fd, meta, allow_new_sidecars=False)
 
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA trusted_schema = OFF")
+        conn.execute("PRAGMA busy_timeout = 400")
         if value_limit is not None and hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
             conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, int(value_limit))
         conn.set_progress_handler(lambda: 1 if time.monotonic() >= deadline else 0, 1000)
         conn.set_authorizer(strict_readonly_authorizer)
+
+        # Acquire a lock-aware read snapshot and re-verify every fd (including any WAL/SHM/journal
+        # sidecar fds lazily opened on the first read).
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-        return ReadonlySqliteHandle(conn, db_fd, dir_fd, meta)
+        after_read_fds = snapshot_open_fds()
+        if after_read_fds is None:
+            raise RuntimeError("Cannot verify SQLite sidecar file descriptors")
+        verify_opened_sqlite_fds(before_fds, after_read_fds, dir_fd, meta, allow_new_sidecars=True)
+
+        return ReadonlySqliteHandle(conn, db_fd, dir_fd, sidecar_fds, meta)
     except Exception as exc:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
+                pass
+        for sfd in sidecar_fds.values():
+            try:
+                os.close(sfd)
+            except OSError:
                 pass
         try:
             os.close(db_fd)
@@ -803,7 +875,6 @@ def inspect_command(req):
                 "pageCount": page_count,
                 "freelistCount": freelist_count,
                 "journal": journal_mode,
-                "walUncheckpointed": bool(meta.get("walUncheckpointed", False)),
                 "foreignKeys": fk_enforced,
                 "synchronous": synchronous,
                 "totalIndexes": total_indexes,

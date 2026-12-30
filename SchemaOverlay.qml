@@ -1639,9 +1639,7 @@ Item {
                     id: freeBadgeTxt
                     anchors.centerIn: parent
                     text: root.activeDb
-                      ? ("Freelist: " + Number(root.activeDb.freeMb || 0).toFixed(2) + " MB  ·  WAL: "
-                        + Number(root.activeDb.walMb || 0).toFixed(2) + " MB"
-                        + (root.activeDb.walUncheckpointed ? " (snapshot)" : ""))
+                      ? ("Freelist: " + Number(root.activeDb.freeMb || 0).toFixed(2) + " MB  ·  WAL: " + Number(root.activeDb.walMb || 0).toFixed(2) + " MB")
                       : ""
                     textFormat: Text.PlainText
                     color: root.warnColor
