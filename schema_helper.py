@@ -5,11 +5,18 @@ Security & reliability invariants:
 - Python 3 standard library only (zero third-party packages).
 - Zero network egress, zero temporary files, zero /tmp writes, zero privilege
   escalation, zero process signaling, zero database mutations.
-- Every database file is verified with O_RDONLY | O_NOFOLLOW, fstat(S_ISREG),
-  and the 16-byte "SQLite format 3\\x00" header before SQLite touches it.
-- Triple read-only lock: SQLite URI ?mode=ro (percent-encoded path),
+- Every database file is opened via dir_fd + O_RDONLY | O_NOFOLLOW, verified
+  with fstat(S_ISREG) and os.pread(16, 0) == "SQLite format 3\\x00", and kept
+  open while SQLite connects with ?mode=ro&immutable=1; immediately after
+  connect (before any SQL runs), /proc/self/fd is checked to prove SQLite
+  opened exactly one fd matching the verified (st_dev, st_ino) and zero
+  -wal/-shm/-journal sidecar files.
+- Triple read-only lock: immutable URI ?mode=ro&immutable=1 (percent-encoded),
   PRAGMA query_only = ON, PRAGMA trusted_schema = OFF, and an explicit
   set_authorizer() allowlist permitting only SELECT/READ/read-only PRAGMAs.
+- Sample row fetches bound cell sizes inside SQL (using typeof/octet_length/
+  substr + SQLITE_LIMIT_LENGTH) and iterate the cursor under a total byte cap
+  so large TEXT/BLOB cells are never materialized into SQLite or Python memory.
 - Strict wall-clock deadlines via sqlite3 progress_handler, bounded stdin
   reads, bounded directory traversal (followlinks=False), and SIGALRM safety nets.
 - All paths and SQL queries pass strictly via stdin JSON (never argv).
@@ -38,6 +45,9 @@ MAX_COLS_PER_TABLE = 64
 MAX_FKS_PER_TABLE = 64
 MAX_SAMPLE_ROWS = 20
 MAX_CELL_CHARS = 120
+MAX_TEXT_INLINE_BYTES = 4096
+MAX_SAMPLE_TOTAL_CHARS = 32768
+MAX_SQLITE_VALUE_BYTES = 65536
 MAX_DDL_CHARS = 4096
 MAX_DBSTAT_FILE_BYTES = 64 * 1024 * 1024
 MAX_SQL_CHARS = 4096
@@ -163,32 +173,98 @@ def resolve_user_path(raw_path):
     return os.path.normpath(s)
 
 
-def verify_sqlite_regular_file(path):
-    """Verify path is a readable non-symlink regular file starting with SQLite 3 magic."""
+def open_verified_sqlite_fd(path):
+    """Open path via dir_fd + O_NOFOLLOW, verify regular SQLite 3 file, and check sidecars safely.
+
+    Returns (db_fd, dir_fd, meta, error_str). Caller owns db_fd and dir_fd and must close them
+    after closing the SQLite connection bound to db_fd.
+    """
     norm = resolve_user_path(path)
     if not norm:
-        return None, "Path must be an absolute path"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = None
+        return None, None, None, "Path must be an absolute path"
+    parent_dir, base_name = os.path.split(norm)
+    if not parent_dir or not base_name or base_name in (".", ".."):
+        return None, None, None, "Invalid database path"
+
+    dir_fd = None
+    db_fd = None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(norm, flags)
-        st = os.fstat(fd)
+        dir_fd = os.open(parent_dir, os.O_RDONLY | os.O_DIRECTORY)
+        db_fd = os.open(base_name, os.O_RDONLY | nofollow, dir_fd=dir_fd)
+        st = os.fstat(db_fd)
         if not stat.S_ISREG(st.st_mode):
-            return None, "Target is not a regular file"
+            return None, None, None, "Target is not a regular file"
         if st.st_size < 100:
-            return None, "File is too small to be a SQLite database"
-        hdr = os.read(fd, 16)
+            return None, None, None, "File is too small to be a SQLite database"
+        hdr = os.pread(db_fd, 16, 0)
         if hdr != SQLITE_MAGIC:
-            return None, "File is not a SQLite 3 database"
-        return {"path": norm, "sizeBytes": st.st_size, "mtime": int(st.st_mtime)}, ""
-    except OSError as exc:
-        return None, str(exc)[:160]
-    finally:
-        if fd is not None:
+            return None, None, None, "File is not a SQLite 3 database"
+
+        # Inspect -wal / -journal sidecars strictly via dir_fd + O_NOFOLLOW (SQLite opens
+        # immutable=1 on db_fd so it never reads, locks, or creates sidecar files itself).
+        wal_bytes = 0
+        wal_uncheckpointed = False
+        for suffix in ("-wal", "-journal"):
+            sfd = None
             try:
-                os.close(fd)
+                sfd = os.open(base_name + suffix, os.O_RDONLY | nofollow, dir_fd=dir_fd)
+                sst = os.fstat(sfd)
+                if stat.S_ISREG(sst.st_mode) and sst.st_dev == st.st_dev:
+                    if suffix == "-wal" and sst.st_size > 0:
+                        wal_bytes = sst.st_size
+                        wal_uncheckpointed = True
             except OSError:
                 pass
+            finally:
+                if sfd is not None:
+                    try:
+                        os.close(sfd)
+                    except OSError:
+                        pass
+
+        meta = {
+            "path": norm,
+            "sizeBytes": st.st_size,
+            "mtime": int(st.st_mtime),
+            "dev": st.st_dev,
+            "ino": st.st_ino,
+            "walBytes": wal_bytes,
+            "walUncheckpointed": wal_uncheckpointed,
+        }
+        ret_db, ret_dir = db_fd, dir_fd
+        db_fd = None
+        dir_fd = None
+        return ret_db, ret_dir, meta, ""
+    except OSError as exc:
+        return None, None, None, str(exc)[:160]
+    finally:
+        if db_fd is not None:
+            try:
+                os.close(db_fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def verify_sqlite_regular_file(path):
+    """Verify path is a readable non-symlink regular file starting with SQLite 3 magic."""
+    db_fd, dir_fd, meta, err = open_verified_sqlite_fd(path)
+    if db_fd is not None:
+        try:
+            os.close(db_fd)
+        except OSError:
+            pass
+    if dir_fd is not None:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+    return meta, err
 
 
 def strict_readonly_authorizer(action, arg1, arg2, dbname, source):
@@ -211,42 +287,109 @@ def strict_readonly_authorizer(action, arg1, arg2, dbname, source):
     return sqlite3.SQLITE_DENY
 
 
-def open_readonly_sqlite(path, deadline):
-    """Open verified SQLite DB with triple read-only protection and a VM progress deadline."""
-    meta, err = verify_sqlite_regular_file(path)
-    if meta is None:
+class ReadonlySqliteHandle:
+    """Read-only SQLite connection bound to its verified kernel file descriptor."""
+
+    def __init__(self, conn, db_fd, dir_fd, meta):
+        self.conn = conn
+        self._db_fd = db_fd
+        self._dir_fd = dir_fd
+        self.meta = meta
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+        if self._db_fd is not None:
+            try:
+                os.close(self._db_fd)
+            except OSError:
+                pass
+            self._db_fd = None
+        if self._dir_fd is not None:
+            try:
+                os.close(self._dir_fd)
+            except OSError:
+                pass
+            self._dir_fd = None
+
+
+def snapshot_open_fds():
+    """Snapshot currently open file descriptors as {fd: (st_dev, st_ino, st_mode)}."""
+    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    out = {}
+    try:
+        names = os.listdir(fd_dir)
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        fd = int(name)
+        try:
+            st = os.fstat(fd)
+            out[fd] = (st.st_dev, st.st_ino, st.st_mode)
+        except OSError:
+            pass
+    return out
+
+
+def open_readonly_sqlite(path, deadline, value_limit=MAX_SQLITE_VALUE_BYTES):
+    """Open verified SQLite DB, bind to verified (st_dev, st_ino), and lock out sidecars."""
+    db_fd, dir_fd, meta, err = open_verified_sqlite_fd(path)
+    if db_fd is None or meta is None:
         raise ValueError(err or "Invalid SQLite file")
 
-    encoded = urllib.parse.quote(meta["path"], safe="/")
     conn = None
-    last_exc = None
-    for uri in (f"file:{encoded}?mode=ro", f"file:{encoded}?mode=ro&immutable=1"):
+    try:
+        before_fds = snapshot_open_fds()
+        if before_fds is None:
+            raise RuntimeError("Cannot inspect open file descriptors to bind database identity")
+
+        # Percent-encode path and pass immutable=1 so SQLite opens only the main DB file and
+        # never opens, reads, locks, or creates -wal/-shm/-journal sidecars.
+        encoded = urllib.parse.quote(meta["path"], safe="/")
+        conn = sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True, timeout=0.6, check_same_thread=True)
+
+        # Immediately verify—BEFORE executing any SQL or reading pages—that SQLite opened
+        # exactly one regular file matching the verified (st_dev, st_ino) held by db_fd.
+        after_fds = snapshot_open_fds()
+        if after_fds is None:
+            raise RuntimeError("Cannot verify SQLite file descriptor identity")
+        new_fds = {fd: info for fd, info in after_fds.items() if fd not in before_fds}
+        if len(new_fds) != 1:
+            raise RuntimeError("Unexpected file descriptors opened by SQLite")
+        opened_dev, opened_ino, opened_mode = next(iter(new_fds.values()))
+        if not stat.S_ISREG(opened_mode) or (opened_dev, opened_ino) != (meta["dev"], meta["ino"]):
+            raise RuntimeError("Database file identity changed during open")
+
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        if value_limit is not None and hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, int(value_limit))
+        conn.set_progress_handler(lambda: 1 if time.monotonic() >= deadline else 0, 1000)
+        conn.set_authorizer(strict_readonly_authorizer)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return ReadonlySqliteHandle(conn, db_fd, dir_fd, meta)
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         try:
-            conn = sqlite3.connect(uri, uri=True, timeout=0.6, check_same_thread=True)
-            # Lock down schema & writes BEFORE enabling authorizer
-            conn.execute("PRAGMA query_only = ON")
-            conn.execute("PRAGMA trusted_schema = OFF")
-            conn.execute("PRAGMA busy_timeout = 400")
-            # Quick smoke read to confirm snapshot works cleanly
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-            break
-        except Exception as exc:
-            last_exc = exc
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
-    if conn is None:
-        raise RuntimeError(f"Could not open read-only SQLite database: {last_exc}")
-
-    def _progress():
-        return 1 if time.monotonic() >= deadline else 0
-
-    conn.set_progress_handler(_progress, 1000)
-    conn.set_authorizer(strict_readonly_authorizer)
-    return conn, meta
+            os.close(db_fd)
+        except OSError:
+            pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        raise RuntimeError(f"Could not open read-only SQLite database: {exc}") from exc
 
 
 def display_short_path(path):
@@ -463,11 +606,13 @@ def build_default_queries(tables):
 
 def inspect_command(req):
     arm_hard_deadline(4.5)
-    conn = None
+    handle = None
     try:
         path = str(req.get("path") or "").strip()
         deadline = time.monotonic() + 3.5
-        conn, meta = open_readonly_sqlite(path, deadline)
+        handle = open_readonly_sqlite(path, deadline)
+        conn = handle.conn
+        meta = handle.meta
 
         def scalar_pragma(name, default=None):
             try:
@@ -485,21 +630,17 @@ def inspect_command(req):
         sync_names = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}
         synchronous = sync_names.get(sync_code, str(sync_code))
 
-        # Check WAL file size read-only (non-symlink)
-        wal_bytes = 0
-        try:
-            wst = os.lstat(meta["path"] + "-wal")
-            if stat.S_ISREG(wst.st_mode):
-                wal_bytes = wst.st_size
-        except OSError:
-            pass
+        # Sidecar WAL size was verified via dir_fd + O_NOFOLLOW during open
+        wal_bytes = int(meta.get("walBytes", 0))
+        if wal_bytes > 0 and journal_mode == "DELETE":
+            journal_mode = "WAL"
 
-        # Read user tables from sqlite_master
+        # Read user tables from sqlite_master with SQL-level DDL length cap
         master_rows = conn.execute(
-            "SELECT name, sql FROM sqlite_master "
+            "SELECT substr(name, 1, 128), substr(COALESCE(sql, ''), 1, ?) FROM sqlite_master "
             "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
             "ORDER BY name LIMIT ?",
-            (MAX_TABLES,),
+            (MAX_DDL_CHARS, MAX_TABLES),
         ).fetchall()
 
         # Byte-exact table + index sizes via dbstat when compiled in (bounded <= 64MB & 0.6s)
@@ -509,7 +650,7 @@ def inspect_command(req):
             conn.set_progress_handler(lambda: 1 if time.monotonic() >= dbstat_deadline else 0, 2000)
             try:
                 for obj_name, total_bytes in conn.execute(
-                    "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"
+                    "SELECT substr(name, 1, 128), SUM(pgsize) FROM dbstat GROUP BY name LIMIT 512"
                 ).fetchall():
                     dbstat_sizes[obj_name] = int(total_bytes or 0)
             except Exception:
@@ -520,7 +661,9 @@ def inspect_command(req):
         # Optional sqlite_stat1 row estimates for instant fallback on huge tables
         stat1_rows = {}
         try:
-            for tbl, stat_txt in conn.execute("SELECT tbl, stat FROM sqlite_stat1").fetchall():
+            for tbl, stat_txt in conn.execute(
+                "SELECT substr(tbl, 1, 128), substr(COALESCE(stat, ''), 1, 64) FROM sqlite_stat1 LIMIT 256"
+            ).fetchall():
                 first = str(stat_txt or "").split()[0] if stat_txt else ""
                 if first.isdigit():
                     stat1_rows[tbl] = int(first)
@@ -571,7 +714,7 @@ def inspect_command(req):
                         unique_cols.add(first_col)
                 try:
                     r_sql = conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (iname,)
+                        "SELECT substr(COALESCE(sql, ''), 1, 1024) FROM sqlite_master WHERE type='index' AND name=?", (iname,)
                     ).fetchone()
                     if r_sql and r_sql[0]:
                         idx_ddls.append(str(r_sql[0]) + ";")
@@ -660,6 +803,7 @@ def inspect_command(req):
                 "pageCount": page_count,
                 "freelistCount": freelist_count,
                 "journal": journal_mode,
+                "walUncheckpointed": bool(meta.get("walUncheckpointed", False)),
                 "foreignKeys": fk_enforced,
                 "synchronous": synchronous,
                 "totalIndexes": total_indexes,
@@ -672,22 +816,20 @@ def inspect_command(req):
     except Exception as exc:
         emit({"ok": False, "error": str(exc)[:220]})
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        if handle is not None:
+            handle.close()
         disarm_hard_deadline()
 
 
 def rows_command(req):
     arm_hard_deadline(2.5)
-    conn = None
+    handle = None
     try:
         path = str(req.get("path") or "").strip()
         table = str(req.get("table") or "").strip()
         deadline = time.monotonic() + 1.8
-        conn, _ = open_readonly_sqlite(path, deadline)
+        handle = open_readonly_sqlite(path, deadline, value_limit=MAX_SQLITE_VALUE_BYTES)
+        conn = handle.conn
 
         exists = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
@@ -696,31 +838,72 @@ def rows_command(req):
             emit({"ok": False, "error": "Table not found"})
             return
 
-        cur = conn.execute(f"SELECT * FROM {quote_ident(table)} LIMIT ?", (MAX_SAMPLE_ROWS,))
-        col_names = [str(d[0])[:48] for d in (cur.description or [])][:MAX_COLS_PER_TABLE]
+        qt = quote_ident(table)
+        col_info = conn.execute(f"PRAGMA table_info({qt})").fetchall()
+        raw_cols = [str(c[1]) for c in col_info[:MAX_COLS_PER_TABLE] if c and c[1]]
+        if not raw_cols:
+            emit({"ok": True, "table": table, "columns": [], "rows": []})
+            return
+
+        # Bound value sizes inside SQL BEFORE fetching into Python so oversized BLOB/TEXT
+        # cells are never materialized by SQLite or Python.
+        has_octet_len = sqlite3.sqlite_version_info >= (3, 43, 0)
+        exprs = []
+        for cname in raw_cols:
+            qc = quote_ident(cname)
+            if has_octet_len:
+                exprs.append(
+                    f"CASE "
+                    f"WHEN typeof({qc})='blob' THEN '<BLOB ' || octet_length({qc}) || 'B>' "
+                    f"WHEN typeof({qc})='text' AND octet_length({qc})>{MAX_TEXT_INLINE_BYTES} THEN '<TEXT ' || octet_length({qc}) || 'B>' "
+                    f"WHEN typeof({qc})='text' AND length({qc})>{MAX_CELL_CHARS} THEN substr({qc},1,{MAX_CELL_CHARS}) || '…' "
+                    f"ELSE {qc} END"
+                )
+            else:
+                exprs.append(
+                    f"CASE "
+                    f"WHEN typeof({qc})='blob' THEN '<BLOB ' || length({qc}) || 'B>' "
+                    f"WHEN typeof({qc})='text' AND length({qc})>{MAX_CELL_CHARS} THEN substr({qc},1,{MAX_CELL_CHARS}) || '…' "
+                    f"ELSE {qc} END"
+                )
+
+        col_names = [c[:48] for c in raw_cols]
+        cur = conn.execute(
+            f"SELECT {', '.join(exprs)} FROM {qt} LIMIT ?",
+            (MAX_SAMPLE_ROWS,),
+        )
         out_rows = []
-        for r in cur.fetchall():
+        total_chars = 0
+        for r in cur:
+            if time.monotonic() >= deadline or len(out_rows) >= MAX_SAMPLE_ROWS:
+                break
             rec = {}
+            row_chars = 0
             for i, cname in enumerate(col_names):
                 v = r[i] if i < len(r) else None
                 if v is None:
                     rec[cname] = None
                 elif isinstance(v, (bytes, bytearray)):
-                    rec[cname] = f"<BLOB {len(v)}B>"
+                    s = f"<BLOB {len(v)}B>"
+                    rec[cname] = s
+                    row_chars += len(s)
                 else:
                     s = str(v)
-                    rec[cname] = s[:MAX_CELL_CHARS] + ("…" if len(s) > MAX_CELL_CHARS else "")
+                    if len(s) > MAX_CELL_CHARS + 1:
+                        s = s[:MAX_CELL_CHARS] + "…"
+                    rec[cname] = s
+                    row_chars += len(s)
+            if out_rows and (total_chars + row_chars) > MAX_SAMPLE_TOTAL_CHARS:
+                break
+            total_chars += row_chars
             out_rows.append(rec)
 
         emit({"ok": True, "table": table, "columns": col_names, "rows": out_rows})
     except Exception as exc:
         emit({"ok": False, "error": str(exc)[:200]})
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        if handle is not None:
+            handle.close()
         disarm_hard_deadline()
 
 
@@ -744,7 +927,7 @@ def sanitize_select_sql(raw_sql):
 
 def explain_command(req):
     arm_hard_deadline(2.5)
-    conn = None
+    handle = None
     try:
         path = str(req.get("path") or "").strip()
         sql, err = sanitize_select_sql(req.get("sql"))
@@ -753,7 +936,8 @@ def explain_command(req):
             return
 
         deadline = time.monotonic() + 1.8
-        conn, _ = open_readonly_sqlite(path, deadline)
+        handle = open_readonly_sqlite(path, deadline)
+        conn = handle.conn
 
         real_tables = {
             str(r[0]): str(r[0])
@@ -846,11 +1030,8 @@ def explain_command(req):
     except Exception as exc:
         emit({"ok": False, "error": str(exc)[:220]})
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        if handle is not None:
+            handle.close()
         disarm_hard_deadline()
 
 
